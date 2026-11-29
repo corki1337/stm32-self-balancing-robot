@@ -15,7 +15,7 @@ log_dir.mkdir(exist_ok=True)
 
 with serial.Serial(port=PORT, baudrate=BAUD, timeout=1) as ser, open(log_file, "w") as f :
 
-    f.write("tick,complementary_angle,kalman_angle,angle_setpoint,pid_output,wheel_speed\n")
+    f.write("tick,complementary_angle,kalman_angle,angle_setpoint,u,wheel_speed\n")
 
     ser.reset_input_buffer()
     i = 0

@@ -8,6 +8,6 @@ typedef struct{
 	float complementary_angle;
 	float kalman_angle;
 	float angle_sp;
-	float pid_output;
+	float u;
 	float wheel_speed;
 }Log_Frame_t;

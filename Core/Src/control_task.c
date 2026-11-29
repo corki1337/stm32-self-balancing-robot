@@ -11,6 +11,7 @@
 #include "imu_data.h"
 #include "encoder.h"
 #include "Log_Frame.h"
+#include "balance.h"
 
 extern QueueHandle_t rcQueue;
 extern QueueHandle_t logQueue;
@@ -19,10 +20,6 @@ void vControlTask(void *pvParameters){
 
 	TickType_t xLastWakeTime;
 	const TickType_t xFrequency = pdMS_TO_TICKS(1);
-
-	int16_t left_encoder_last_pos = 0;
-	int16_t right_encoder_last_pos = 0;
-
 
 	PID_Controller_t pid1 = {
 			.kp = 10.f,
@@ -40,12 +37,20 @@ void vControlTask(void *pvParameters){
 			.kd = 0.f,
 			.dt = 0.010f,
 			.saturation = 5.f
-	        };
+	};
+	LQR_Controller_t lqr = {
+			.k = { -3.162f, -23.120f, -25.932f, -2.902f },
+			.saturation = 12.f
+	};
+	Balance_Controller_t controller = {
+			.mode = 0,
+			.pid_angle = &pid1,
+			.pid_speed = &pid_speed,
+			.angle_sp = 0.f,
+			.lqr = &lqr };
+	Balance_State_t state = {0};
 
-	const float angle_setpoint_base = 0.f;
-	float angle_setpoint = angle_setpoint_base;
 	float wheel_speed_filt = 0.f;
-	uint8_t speed_loop_cnt = 0;
 
 	uint8_t log_cnt = 0;
 
@@ -63,6 +68,19 @@ void vControlTask(void *pvParameters){
 	mpu6050_init();
 	vTaskDelay(pdMS_TO_TICKS(1000));
 
+
+
+
+
+	int16_t buffer_l[10] = {0};
+	int16_t buffer_r[10] = {0};
+
+	uint8_t buffer_i = 0;
+
+	int16_t last_l = 0;
+	int16_t last_r = 0;
+
+	float wheel_pos = 0.f;
 
 
 	xLastWakeTime = xTaskGetTickCount();
@@ -91,37 +109,38 @@ void vControlTask(void *pvParameters){
 			stop_motors_fnc();
 		}
 
-		if(++speed_loop_cnt >= 10){
-			speed_loop_cnt = 0;
-            int16_t current_left  = encoder_read_left();
-            int16_t current_right = encoder_read_right();
+		int16_t left = encoder_read_left();
+		int16_t right = encoder_read_right();
 
-            int16_t d_left  = current_left  - left_encoder_last_pos;
-            int16_t d_right = current_right - right_encoder_last_pos;
+		int16_t speed_l = left - buffer_l[buffer_i];
+		int16_t speed_r = right - buffer_r[buffer_i];
 
-            left_encoder_last_pos  = current_left;
-            right_encoder_last_pos = current_right;
+		buffer_l[buffer_i] = left;
+		buffer_r[buffer_i] = right;
 
-            float wheel_speed = 0.5f * (d_left + d_right);
-            wheel_speed_filt += 0.3f * (wheel_speed - wheel_speed_filt);
+		buffer_i = (buffer_i+1) % 10;
 
-            angle_setpoint = angle_setpoint_base + pid_regulator(&pid_speed, speed_setpoint, wheel_speed_filt, 0.f);
-		}
+		float wheel_speed = 0.5f * (speed_l + speed_r);
+		wheel_speed_filt += 0.035f * (wheel_speed - wheel_speed_filt);
+		wheel_pos += 0.5f * ((int16_t)(left - last_l) + (int16_t)(right - last_r));
+		last_l = left;
+		last_r = right;
 
-		//printf("Left: %d\nRight: %d\n", current_left, current_right);
+		state.angle = current_angle;
+		state.angle_rate = -scaled_data.gyro_y;
+		state.wheel_speed = wheel_speed_filt;
+		state.wheel_pos = wheel_pos;
+		controller.speed_sp = speed_setpoint;
 
+		float u = balance_update(&state, &controller, 0.001f);
 
-		float angle_rate = -scaled_data.gyro_y;
-		float pid_output = pid_regulator(&pid1, angle_setpoint, current_angle, angle_rate);
-
-		if(fabsf(pid_output) + fabsf(turn) > 100){
-			DRV8874_set_speed(MOTOR_LEFT, pid_output);
-			DRV8874_set_speed(MOTOR_RIGHT, pid_output);
+		if(fabsf(u) + fabsf(turn) > 100){
+			DRV8874_set_speed(MOTOR_LEFT, u);
+			DRV8874_set_speed(MOTOR_RIGHT, u);
 		}else{
-			DRV8874_set_speed(MOTOR_LEFT, pid_output-turn);
-			DRV8874_set_speed(MOTOR_RIGHT, pid_output+turn);
+			DRV8874_set_speed(MOTOR_LEFT, u-turn);
+			DRV8874_set_speed(MOTOR_RIGHT, u+turn);
 		}
-		//printf("pid out: %d\n", pid_output);
 
 
 
@@ -131,8 +150,8 @@ void vControlTask(void *pvParameters){
 					.tick = xTaskGetTickCount(),
 					.complementary_angle = current_angle,
 					.kalman_angle = 0.f,
-					.angle_sp = angle_setpoint,
-					.pid_output = pid_output,
+					.angle_sp = controller.angle_sp,
+					.u = u,
 					.wheel_speed = wheel_speed_filt
 			};
 			xQueueSend(logQueue, &frame, 0);
