@@ -20,7 +20,7 @@ ax1.grid(True)
 
 
 ax2.set_xlabel("time [s]")
-ax2.plot(t, df["pid_output"], label = "pid output")
+ax2.plot(t, df["u"], label = "u output")
 ax2.set_ylabel("motor PWM output [%]")
 ax2.legend()
 ax2.grid(True)

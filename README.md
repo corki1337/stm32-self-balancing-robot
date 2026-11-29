@@ -1,9 +1,11 @@
 # STM32 Self-Balancing Robot
 
-A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRTOS**. It stays upright using a cascade of two controllers: a PI wheel-speed loop and a PD tilt-angle loop. Tilt angle is estimated from an **MPU6050** via a complementary filter. Drive and steering commands come from an RC transmitter through an **ExpressLRS** receiver over the **CRSF** protocol. The CRSF protocol is implemented from scratch, with no third-party libraries.
+[![Tests](https://github.com/corki1337/stm32-self-balancing-robot/actions/workflows/tests.yml/badge.svg)](https://github.com/corki1337/stm32-self-balancing-robot/actions/workflows/tests.yml)
+
+A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRTOS**. It can balance with either of two controllers: a **cascaded PID** (PI wheel-speed loop + PD tilt-angle loop) or a **full-state LQR** designed from a physical model of the robot in MATLAB. Tilt angle is estimated from an **MPU6050** via a complementary filter. Drive and steering commands come from an RC transmitter through an **ExpressLRS** receiver over the **CRSF** protocol, implemented from scratch and covered by host-side unit tests that run in GitHub Actions.
 
 <p align="center">
-  <img src="demo.gif" alt="Robot balancing and driving under RC control" width="480">
+  <img src="docs/demo.gif" alt="Robot balancing and driving under RC control" width="480">
 </p>
 
 ---
@@ -14,28 +16,36 @@ A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRT
 - [Hardware](#hardware)
 - [Wiring (Pinout)](#wiring-pinout)
 - [Software Architecture](#software-architecture)
-- [Control Loop](#control-loop)
-- [Angle Estimation](#angle-estimation)
+- [State Measurement](#state-measurement)
+- [Controllers](#controllers)
+  - [Cascaded PID](#cascaded-pid)
+  - [LQR](#lqr)
+  - [PID vs LQR](#pid-vs-lqr)
 - [Motor Drive](#motor-drive)
 - [CRSF Reception from ExpressLRS](#crsf-reception-from-expresslrs)
+- [Telemetry Logging](#telemetry-logging)
+- [Unit Tests and CI](#unit-tests-and-ci)
 - [Safety](#safety)
 - [Project Structure](#project-structure)
 - [Building and Flashing](#building-and-flashing)
 - [Tuning](#tuning)
+- [Known Limitations](#known-limitations)
 
 ---
 
 ## Key Features
 
 - **1 kHz stabilization loop** in a high-priority FreeRTOS task, using `vTaskDelayUntil` for zero period drift.
-- **Cascade control**: an outer PI wheel-speed loop (100 Hz) sets the tilt angle reference for an inner PD angle loop (1 kHz).
-- **D-term computed from the gyroscope**, not from error differentiation, so no spikes on setpoint changes.
-- **Anti-windup** via integration rollback when the output saturates.
+- **Two interchangeable controllers** behind a common interface (`balance_update()`): cascaded PID or LQR, selected with a single field.
+- **LQR designed from a physical model**: 4-state linearized model (position, velocity, tilt, tilt rate) with a DC motor model including back-EMF; gains computed in MATLAB (`tools/robot_model.m`).
+- **Cascaded PID**: outer PI wheel-speed loop (100 Hz) sets the tilt reference for an inner PD angle loop (1 kHz), with the D-term taken from the gyroscope and anti-windup.
+- **Wheel speed at 1 kHz** from a 10 ms sliding window over encoder counts, without losing resolution.
 - **Custom CRSF parser**: sync on the address byte, CRC-8 (DVB-S2) verification, and unpacking of 16 × 11-bit channels.
 - **UART with DMA in Receive-to-Idle mode**: one interrupt per frame instead of per byte; processing runs in a task, not in the ISR.
+- **Telemetry logging** at 100 Hz over UART, with Python scripts to record CSV logs and plot them.
+- **Host-side unit tests** (Unity + AddressSanitizer) for the CRSF decoder, run on every push and pull request via **GitHub Actions**.
 - **Failsafe**: no receiver data for 200 ms zeros out the drive and steering commands.
 - **Motor shutdown** when the robot tips over (tilt exceeds 50°).
-- **Gyroscope zero calibration** at startup (500 samples).
 
 ---
 
@@ -46,7 +56,8 @@ A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRT
 | Microcontroller | STM32L476RG (Nucleo-L476RG), Cortex-M4F, 80 MHz | logic, control, FreeRTOS |
 | IMU | MPU6050 (I²C) | accelerometer and gyroscope |
 | Motor drivers | 2× TI DRV8874 (PH/EN mode) | H-bridges for DC motors |
-| Motors | 2× DC with quadrature encoders | drive and wheel speed measurement |
+| Motors | 2× DC, 18.75:1 gearbox, 11 PPR Hall encoders | drive and wheel speed measurement |
+| Wheels | Ø 65 mm | |
 | RC receiver | ExpressLRS ER4 (CRSF output) | receives commands from transmitter |
 | Transmitter | RC transmitter with ExpressLRS module | control |
 
@@ -65,13 +76,13 @@ A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRT
 | MPU6050 SCL / SDA | PB8 / PB9 | I2C1 | Fast Mode, 400 kHz |
 | CRSF from receiver (RX TX pin) | PA10 | USART1_RX | 420000 baud, DMA1 Ch5 |
 | CRSF to receiver (RX RX pin) | PA9 | USART1_TX | unused (no telemetry) |
-| Debug console | PA2 / PA3 | USART2 | 115200 baud, via ST-LINK VCP |
+| Telemetry log | PA2 / PA3 | USART2 | 921600 baud, via ST-LINK VCP |
 
 ---
 
 ## Software Architecture
 
-The system runs on **FreeRTOS** (CMSIS-RTOS v2) with two application tasks:
+The system runs on **FreeRTOS** (CMSIS-RTOS v2) with three application tasks:
 
 ```mermaid
 flowchart LR
@@ -83,83 +94,37 @@ flowchart LR
     IMU[MPU6050] -- I2C --> CTRL
     ENC[Encoders<br/>TIM3 / TIM4] --> CTRL
     CTRL -- PWM + PH --> DRV[DRV8874 ×2]
+    CTRL -- every 10 ms --> LQ[(logQueue<br/>depth 5)]
+    LQ --> LOG[vLoggingTask<br/>low priority]
+    LOG -- CSV lines<br/>921600 baud --> PC[PC: tools/log_to_csv.py]
 ```
 
 | Task | Priority | Period | Responsibility |
 |---|---|---|---|
-| `vControlTask` | `osPriorityHigh` | 1 ms | IMU read, filter, PID cascade, motor drive |
+| `vControlTask` | `osPriorityHigh` | 1 ms | IMU read, angle filter, wheel odometry, controller, motor drive |
 | `vCommunicationTask` | `osPriorityLow` | event-driven (CRSF frame) or every 200 ms | CRSF reception and decoding, command forwarding to queue |
+| `vLoggingTask` | `osPriorityLow` | event-driven (log frame) | formatting log frames and sending them over USART2 |
 
 ### Inter-Task Communication
 
 - **ISR → communication task**: *direct-to-task notification* (`xTaskNotifyFromISR` with `eSetValueWithOverwrite`). The notification value carries the number of bytes received, so no separate queue or semaphore is needed.
-- **Communication task → control task**: a queue `rcQueue` of **depth 1**, written via `xQueueOverwrite`. The queue always holds only the most recent command (`RC_Command_t { speed, turn }`). The controller never gets stale, outdated stick positions.
+- **Communication task → control task**: a queue `rcQueue` of **depth 1**, written via `xQueueOverwrite`. It always holds only the most recent command (`RC_Command_t { speed, turn }`), so the controller never acts on stale stick positions.
+- **Control task → logging task**: a queue `logQueue` of depth 5, written with zero timeout. If the logger falls behind, frames are dropped; the control loop never blocks on logging.
 
 ---
 
-## Control Loop
+## State Measurement
 
-The robot is an inverted pendulum: to stay upright the wheels must constantly "drive under" the center of mass. The control is **cascaded**:
+Both controllers read the same state, gathered every 1 ms into `Balance_State_t`:
 
-```mermaid
-flowchart LR
-    SP[speed_setpoint<br/>from transmitter] --> PS[PI speed<br/>100 Hz]
-    WS[wheel speed<br/>from encoders, LP filter] --> PS
-    PS -- angle setpoint<br/>±5° --> PA[PID angle<br/>1 kHz]
-    ANG[angle from<br/>complementary filter] --> PA
-    GYR[angular rate<br/>from gyroscope] -- D-term --> PA
-    PA -- duty cycle ±100% --> MIX[turn mixer]
-    TURN[turn from transmitter] --> MIX
-    MIX --> L[left motor]
-    MIX --> R[right motor]
-```
+| Field | Source | Unit |
+|---|---|---|
+| `angle` | complementary filter (IMU) | ° |
+| `angle_rate` | gyroscope Y axis | °/s |
+| `wheel_speed` | encoders, 10 ms sliding window + low-pass filter | ticks / 10 ms |
+| `wheel_pos` | encoders, accumulated | ticks |
 
-### Inner Loop: Angle (1 kHz)
-
-| Parameter | Value |
-|---|---|
-| `kp` | 10 |
-| `kd` | 0.45 |
-| `ki` | 0 |
-| `dt` | 1 ms |
-| saturation | ±100 (% PWM duty) |
-
-The derivative term does not differentiate the error; instead it takes the angular rate straight from the gyroscope:
-
-```
-u = kp · (θ_ref − θ) − kd · ω_gyro + ki · ∫e dt
-```
-
-This gives a clean D signal with no numerical differentiation noise and no jerks when the angle setpoint changes from the speed loop.
-
-### Outer Loop: Speed (100 Hz)
-
-Every 10 iterations of the angle loop, i.e. every 10 ms:
-
-1. Read encoder counters (TIM3, TIM4) and compute the difference from the previous reading. The counters are 16-bit and the difference is computed on `int16_t`, so counter overflow is handled automatically.
-2. Average speed of both wheels, first-order low-pass filter (`α = 0.3`).
-3. PI speed controller (`kp = 1.5`, `ki = 0.1`) computes the **angle setpoint** for the inner loop, clamped to **±5°**. There is no D-term here: it would require differentiating noisy encoder pulses, and damping is already provided by the angle loop.
-
-To drive forward the robot must first lean forward. The speed loop does exactly that: instead of spinning the wheels directly, it tilts the robot, and the angle loop "catches up" with the tilt. The same loop, when commanded zero speed, corrects the slow drift that would remain with angle control alone.
-
-### Anti-Windup
-
-When the controller output saturates, the last integrator increment is rolled back (*conditional integration*). The integral does not grow unbounded while the actuators are already at their limit.
-
-### Turn Mixer
-
-```
-left  = u − turn
-right = u + turn
-```
-
-If adding the turn command would push either motor beyond ±100%, the turn is ignored. **Staying upright takes priority** over executing a turn.
-
----
-
-## Angle Estimation
-
-Tilt angle (Y-axis) from a **complementary filter**:
+### Tilt Angle: Complementary Filter
 
 ```
 θ_acc = atan2(a_x, √(a_y² + a_z²))
@@ -172,21 +137,129 @@ Tilt angle (Y-axis) from a **complementary filter**:
 | `dt` | 1 ms | loop period |
 | time constant | ≈ 0.5 s | `τ = α·dt / (1 − α)` |
 
-- The **gyroscope** tracks fast changes well but drifts when integrated.
-- The **accelerometer** gives an absolute angle relative to gravity but is noisy and disturbed by the robot's accelerations.
+The gyroscope tracks fast changes but drifts when integrated; the accelerometer gives an absolute angle relative to gravity but is noisy and disturbed by the robot's own accelerations. The filter takes the high frequencies from the gyroscope and only the slow component from the accelerometer.
 
-The filter takes the high frequencies from the gyroscope and only the slow-varying component from the accelerometer, which corrects the drift.
+**MPU6050 configuration**: accelerometer ±2 g, gyroscope ±500 °/s, DLPF setting 3 (≈ 44 Hz), all 14 data bytes read in one I²C transfer from `0x3B`. The gyroscope zero offset is averaged over 500 samples at startup, so **the robot must remain stationary during calibration**.
 
-### MPU6050 Configuration
+### Wheel Speed and Position
 
-| Register | Setting |
+Encoders run in TIM3/TIM4 encoder mode (`TI1`, both edges of channel A), giving **412.5 ticks per wheel revolution** (2 × 11 PPR × 18.75).
+
+Counting ticks over a single 1 ms period would give only a few counts and a heavily quantized signal. Instead, the last 10 counter readings are kept in a ring buffer and the speed is the difference against the reading from 10 ms ago. This gives the resolution of a 10 ms measurement, refreshed every 1 ms. A first-order low-pass filter (`α = 0.035` at 1 kHz) smooths it further. Differences are computed on `int16_t`, so 16-bit counter overflow is handled automatically.
+
+Wheel position is the running sum of per-cycle encoder increments (average of both wheels).
+
+---
+
+## Controllers
+
+The controller is selected by `mode` in `Balance_Controller_t` (`control_task.c`): `0` = cascaded PID, `1` = LQR. Both return the motor command `u` as a duty cycle in percent (±100), which then goes through the turn mixer:
+
+```
+left  = u − turn
+right = u + turn
+```
+
+If adding the turn command would push either motor beyond ±100%, the turn is ignored. **Staying upright takes priority** over executing a turn.
+
+### Cascaded PID
+
+```mermaid
+flowchart LR
+    SP[speed setpoint<br/>from transmitter] --> PS[PI speed<br/>100 Hz]
+    WS[wheel speed] --> PS
+    PS -- angle setpoint<br/>±5° --> PA[PD angle<br/>1 kHz]
+    ANG[tilt angle] --> PA
+    GYR[tilt rate<br/>from gyroscope] -- D-term --> PA
+    PA -- u ±100% --> MIX[turn mixer]
+```
+
+**Inner loop: angle (1 kHz)**
+
+| Parameter | Value |
 |---|---|
-| accelerometer range | ±2 g (16384 LSB/g) |
-| gyroscope range | ±500 °/s (65.5 LSB/(°/s)) |
-| DLPF (`CONFIG`) | 3, approx. 44 Hz |
-| read | 14 bytes in a single I²C transfer from `0x3B` |
+| `kp` | 10 |
+| `kd` | 0.45 |
+| `ki` | 0 |
+| saturation | ±100 (% PWM duty) |
 
-At startup, the **gyroscope zero offset** is computed as the average of 500 samples. **The robot must remain stationary during this time.**
+The derivative term does not differentiate the error; it takes the angular rate straight from the gyroscope:
+
+```
+u = kp · (θ_ref − θ) − kd · ω_gyro + ki · ∫e dt
+```
+
+This gives a clean D signal without numerical differentiation noise and without jerks when the angle setpoint changes.
+
+**Outer loop: speed (100 Hz)**
+
+A PI controller (`kp = 1.5`, `ki = 0.1`) compares the wheel speed with the commanded speed and outputs the **angle setpoint** for the inner loop, clamped to **±5°**. To drive forward the robot must first lean forward: the speed loop tilts the robot and the angle loop "catches up" with the tilt. With zero commanded speed, the same loop corrects slow drift.
+
+**Anti-windup**: when the output saturates, the last integrator increment is rolled back (*conditional integration*).
+
+### LQR
+
+The LQR uses a linearized model of the robot as a cart with an inverted pendulum, driven by two DC motors. The model and gain design are in [`tools/robot_model.m`](tools/robot_model.m).
+
+**State and input**
+
+```
+x = [ x, ẋ, θ, θ̇ ]ᵀ        position [m], velocity [m/s], tilt [rad], tilt rate [rad/s]
+u = motor voltage [V]     same voltage on both motors
+```
+
+**Model**
+
+- Body mass, center-of-mass height and moment of inertia are computed from the individual parts (motors, main body block, top part).
+- Wheel inertia is modeled as a solid disc.
+- The motors are modeled from winding resistance (14.8 Ω), motor constant (0.0191 V·s/rad) and gear ratio (18.75), including **back-EMF**. The motor torque therefore depends on the relative speed between the wheel and the body (`ẋ/r − θ̇`).
+
+**Gain design**
+
+```matlab
+Q   = diag([200, 5, 500, 20]);   % x, ẋ, θ, θ̇
+R_u = 20;
+K   = lqr(A, B, Q, R_u);         % K = [-3.162, -23.120, -25.932, -2.902]
+```
+
+`Q(1)` sets how firmly the robot holds its position, `Q(3)` how stiffly it holds the upright, and `R_u` scales down the overall aggressiveness. A smaller `R_u` gave noticeably higher gains on the tilt rate, which made the robot vibrate due to gyro noise, gearbox backlash and the motor deadzone.
+
+**Implementation (`balance.c`)**
+
+Every 1 ms the firmware converts the measured state to the SI units the model expects:
+
+| State | Conversion |
+|---|---|
+| θ | `angle · π/180` |
+| θ̇ | `angle_rate · π/180` |
+| x | `wheel_pos · (2πr / 412.5) + r · θ` |
+| ẋ | `wheel_speed · (2πr / 412.5) / 0.01 s + r · θ̇` |
+
+The `+ r·θ` terms are needed because the encoders measure wheel rotation **relative to the body**, not relative to the ground.
+
+The control law `u = −K · (x − x_ref)` gives volts, which are converted to duty cycle with a fixed supply voltage: `u_% = u_V / 12 V · 100`. The commanded speed from the transmitter becomes the velocity reference, and the position reference is integrated from it (`x_ref += v_ref · dt`), so the robot holds position when the stick is centered and follows it when driving.
+
+The model is continuous-time. At a 1 kHz loop rate, gains from a discrete design (`lqrd`, Ts = 1 ms) differ by about 1%, so the continuous gains are used directly.
+
+### PID vs LQR
+
+Both controllers balancing in place and recovering from manual pushes (complementary filter, same robot and surface):
+
+<p align="center">
+  <img src="docs/PID_CascadeController.png" alt="Cascaded PID: tilt angle, angle setpoint and motor output" width="800">
+  <br><em>Cascaded PID</em>
+</p>
+
+<p align="center">
+  <img src="docs/LQRcontroller.png" alt="LQR: tilt angle and motor output" width="800">
+  <br><em>LQR</em>
+</p>
+
+Observations:
+
+- **PID**: after a push, the speed loop drives the angle setpoint into its ±5° limit and holds it there while the robot brakes, so a recovery takes about 2 s. In the last part of the log the robot leans about −2° while the speed loop slowly removes the drift.
+- **LQR**: pushes of up to about 7–9° are recovered within roughly 1 s, with a single overshoot. Because position is part of the state, the LQR also pulls the robot back toward its starting point; the PID cascade only controls speed. Bursts of vibration may appear while braking (around 10 s in the plot), caused by encoder quantization and gearbox backlash at low wheel speed.
+- The pushes were applied by hand, so their size differs between runs, and wheel position was not logged. The plots show qualitative behavior and are not a strict benchmark.
 
 ---
 
@@ -197,13 +270,16 @@ The **DRV8874** driver operates in **PH/EN mode**:
 - **EN** is the PWM output from TIM2: 80 MHz / 4000 = **20 kHz**, above the audible range.
 - **PH** is a GPIO pin that sets the direction of rotation.
 
-The input to `DRV8874_set_*_speed()` is a duty cycle in percent, from −100 to +100. Before being sent to the PWM, the value passes through:
+The input to `DRV8874_set_speed()` is a duty cycle in percent, from −100 to +100. Before reaching the PWM, the value passes through `motor_logic()`:
 
 | Input range | Result | Purpose |
 |---|---|---|
 | \|u\| < 2 | 0 | deadzone, prevents motor buzzing while standing |
-| 2 ≤ \|u\| < 5 | ±5 | static friction compensation, motor won't spin below a certain threshold |
+| 2 ≤ \|u\| < 3 | ±3 | static friction compensation, motor won't spin below a certain threshold |
 | \|u\| > 100 | ±100 | saturation |
+| NaN | 0 | protection against invalid controller output |
+
+`motor_logic()` has no HAL dependencies, so it can be tested on the host.
 
 ---
 
@@ -212,7 +288,7 @@ The input to `DRV8874_set_*_speed()` is a duty cycle in percent, from −100 to 
 ### Physical Layer
 
 - **USART1, 420000 baud, 8N1**, pin PA10.
-- **DMA in Receive-to-Idle mode** (`HAL_UARTEx_ReceiveToIdle_DMA`). Bytes are transferred to the buffer without CPU involvement; an interrupt fires only when the line goes idle, i.e. after a complete frame.
+- **DMA in Receive-to-Idle mode** (`HAL_UARTEx_ReceiveToIdle_DMA`). Bytes are transferred to the buffer without CPU involvement; an interrupt fires only when the line goes idle, i.e. after a complete frame. The DMA half-transfer interrupt is disabled.
 
 ### RC Frame Format (`RC_CHANNELS_PACKED`)
 
@@ -226,9 +302,9 @@ The input to `DRV8874_set_*_speed()` is a duty cycle in percent, from −100 to 
 
 ### Decoding (`crsf.c`)
 
-1. **Synchronization**: scan the buffer for `0xC8`, length `24`, and type `0x16`. The DMA buffer does not always start at the beginning of a frame.
+1. **Synchronization**: scan the buffer for `0xC8`, length `24` and type `0x16`. The DMA buffer does not always start at the beginning of a frame.
 2. **CRC-8 DVB-S2** (polynomial `0xD5`, 256-entry lookup table) computed over the bytes from the type field through the end of the payload and compared to the last byte of the frame.
-3. **Channel unpacking**: for channel `i`, the bit offset is `i · 11`. Four bytes are read from the payload as a 32-bit word, shifted by `bit_offset % 8`, and masked with `0x7FF`.
+3. **Channel unpacking**: for channel `i`, the bit offset is `i · 11`. Bytes are read from the payload as a 32-bit word, shifted by `bit_offset % 8` and masked with `0x7FF`.
 
 ### Mapping to Commands
 
@@ -237,11 +313,60 @@ CRSF channel values: **172** (min), **992** (center), **1811** (max).
 | Channel | Command | Scaled range |
 |---|---|---|
 | CH1 | `turn` (steering) | ±30 |
-| CH2 | `speed_setpoint` (drive) | ±5 (encoder pulses / 10 ms) |
+| CH2 | `speed` (drive) | ±5 encoder ticks / 10 ms (≈ ±0.25 m/s) |
 
 ```
 value = (channel − 992) · MAX / 819     # deadzone ±8 around center
 ```
+
+---
+
+## Telemetry Logging
+
+Every 10 ms the control task sends a `Log_Frame_t` to the logging task, which formats it as one CSV line and sends it over USART2 (ST-LINK virtual COM port, **921600 baud**):
+
+| Column | Content |
+|---|---|
+| `tick` | FreeRTOS tick [ms] |
+| `complementary_angle` | tilt angle [°] |
+| `kalman_angle` | reserved for a future Kalman filter (currently 0) |
+| `angle_setpoint` | angle setpoint of the PID cascade [°] |
+| `u` | controller output [% PWM] |
+| `wheel_speed` | filtered wheel speed [ticks / 10 ms] |
+
+On the PC side (`tools/`, requires Python 3):
+
+```bash
+pip install -r tools/requirements.txt
+python tools/log_to_csv.py    # records to logs/<timestamp>.csv, stop with Ctrl+C
+python tools/plot_log.py      # plots the most recent log
+```
+
+The serial port is set by `PORT` in `log_to_csv.py`. The `logs/` directory is git-ignored.
+
+---
+
+## Unit Tests and CI
+
+The CRSF decoder is tested on the host (no hardware needed) with the [Unity](https://github.com/ThrowTheSwitch/Unity) framework, included as a git submodule in `test/unity`. Tests are built with **AddressSanitizer**, so out-of-bounds reads in the parser fail the test run.
+
+Test cases (`test/test_crsf.c`) cover:
+
+- CRC-8 against a standard check vector,
+- valid frames: all channels at maximum, single channels (CH1, CH2, CH16) at maximum, center values,
+- rejection of a wrong sync byte, wrong length, wrong frame type, bad CRC and a too-short buffer,
+- frame synchronization when the frame is shifted in the buffer or preceded by a false sync byte.
+
+Running locally:
+
+```bash
+git submodule update --init
+cmake -S test -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+**GitHub Actions** (`.github/workflows/tests.yml`) runs the same steps on Ubuntu on every push to `main` and on every pull request. The badge at the top of this README shows the current status.
 
 ---
 
@@ -252,9 +377,9 @@ value = (channel − 992) · MAX / 819     # deadzone ±8 around center
 | No receiver data for 200 ms | `speed = 0`, `turn = 0`: robot stands in place and keeps balancing |
 | Corrupted frame (bad CRC) | ignored, last valid command is kept |
 | Tilt > 50° (tip-over) | motors disabled permanently until reset |
-| IMU read error | loop uses the last valid angle |
+| IMU read error | 2 ms I²C timeout, loop uses the last valid angle |
 
-Failsafe works via the `xTaskNotifyWait` timeout: if no UART interrupt notification arrives within 200 ms, the communication task writes zeros to the queue on its own.
+Failsafe works via the `xTaskNotifyWait` timeout: if no UART notification arrives within 200 ms, the communication task writes zeros to the queue on its own. The short I²C timeout keeps a failed IMU read from stalling the 1 kHz loop.
 
 ---
 
@@ -262,25 +387,32 @@ Failsafe works via the `xTaskNotifyWait` timeout: if no UART interrupt notificat
 
 ```
 Core/
-├── Inc/
-│   ├── communication_task.h   # CRSF task, rcQueue declaration
-│   ├── control_task.h         # control task
-│   ├── crsf.h                 # RC channel types, decoder
-│   ├── DRV8874.h              # motor driver
-│   ├── filters.h              # complementary filter
-│   ├── mpu6050.h              # IMU
-│   ├── pid.h                  # PID controller
-│   ├── RC_Command.h           # command struct { speed, turn }
-│   └── FreeRTOSConfig.h
+├── Inc/                       # headers for the modules below
 └── Src/
     ├── main.c                 # peripheral init, task and queue creation
-    ├── control_task.c         # 1 kHz loop: IMU, PID cascade, motors
+    ├── control_task.c         # 1 kHz loop: IMU, odometry, controller, motors, log frames
+    ├── balance.c              # controller selection, PID cascade, LQR state conversion
+    ├── pid.c                  # PID with D-from-measurement and anti-windup
+    ├── lqr.c                  # state-feedback law u = −K(x − x_ref) with saturation
+    ├── filters.c              # complementary filter
+    ├── mpu6050.c              # init, gyroscope calibration, I²C read
+    ├── encoder.c              # encoder timers
+    ├── DRV8874.c              # PWM + PH output, tip-over stop
+    ├── motor_logic.c          # deadzone, minimum duty, saturation (HAL-free)
     ├── communication_task.c   # UART/DMA reception, failsafe, scaling
     ├── crsf.c                 # sync, CRC-8, channel unpacking
-    ├── DRV8874.c              # PWM + PH, deadzone, saturation
-    ├── mpu6050.c              # init, gyroscope calibration, I²C read
-    ├── filters.c              # complementary filter
-    └── pid.c                  # PID with D-from-measurement and anti-windup
+    └── logging_task.c         # CSV formatting, USART2 output
+test/
+├── test_crsf.c                # CRSF unit tests
+├── CMakeLists.txt
+└── unity/                     # Unity test framework (submodule)
+tools/
+├── robot_model.m              # robot model and LQR gain design (MATLAB)
+├── log_to_csv.py              # serial log recorder
+├── plot_log.py                # log plotter
+└── requirements.txt
+docs/                          # demo GIF and plots
+.github/workflows/tests.yml    # CI
 ```
 
 Peripheral and FreeRTOS configuration is in `robocik.ioc` (STM32CubeMX).
@@ -291,10 +423,11 @@ Peripheral and FreeRTOS configuration is in `robocik.ioc` (STM32CubeMX).
 
 **Requirements:** STM32CubeIDE 1.16+ and a Nucleo-L476RG board (or an STM32L476RG with ST-LINK).
 
-1. `File → Import → Existing Projects into Workspace` and select the repository directory.
-2. `Project → Build Project`.
-3. `Run → Debug` flashes via ST-LINK.
-4. Debug console: ST-LINK COM port, **115200 baud**.
+1. Clone with submodules: `git clone --recursive https://github.com/corki1337/stm32-self-balancing-robot.git`
+2. `File → Import → Existing Projects into Workspace` and select the repository directory.
+3. Choose the controller: `mode` in `Balance_Controller_t` in `control_task.c` (`0` = PID, `1` = LQR).
+4. `Project → Build Project`.
+5. `Run → Debug` flashes via ST-LINK.
 
 **At startup** the robot must remain stationary (ideally propped upright) for about 2 seconds while the gyroscope calibration runs.
 
@@ -308,9 +441,25 @@ Peripheral and FreeRTOS configuration is in `robocik.ioc` (STM32CubeMX).
 
 ## Tuning
 
-Recommended order for balancing robots:
+### Cascaded PID
 
-1. **Angle loop only** (speed loop disabled, `angle_setpoint = 0`): increase `kp` until the robot starts oscillating, then increase `kd` until the oscillations disappear.
-2. **Speed loop**: start with a small `kp` until the robot stops drifting away. `ki` eliminates slow drift in one direction.
-3. **Angle setpoint saturation (±5°)** limits how much the speed loop can tilt the robot, effectively capping the maximum acceleration.
-4. **`MAX_SPEED` and `MAX_TURN`** in `communication_task.c` set the stick sensitivity.
+1. **Angle loop only** (speed loop disabled, angle setpoint = 0): increase `kp` until the robot starts oscillating, then increase `kd` until the oscillations disappear.
+2. **Speed loop**: start with a small `kp` until the robot stops drifting away. `ki` removes slow drift in one direction.
+3. **Angle setpoint saturation (±5°)** limits how far the speed loop can tilt the robot, effectively capping the maximum acceleration.
+
+### LQR
+
+1. Change `Q` / `R_u` in `tools/robot_model.m`, run it and paste the printed `K` into `control_task.c`.
+2. Change one weight at a time, by a factor of 2–3, and compare logs from the same test.
+3. Vibrations while standing: increase `R_u` or reduce `Q(4)`. Slow position drift: increase `Q(1)`.
+
+`MAX_SPEED` and `MAX_TURN` in `communication_task.c` set the stick sensitivity for both controllers.
+
+---
+
+## Known Limitations
+
+- **LQR overshoots the commanded speed when driving.** Holding a constant speed requires a constant voltage to overcome motor back-EMF (≈ 11 V per m/s). Without a velocity feedforward term, the LQR can only produce it from a tracking error, so it drives faster than commanded and ends up ahead of the position reference. After the stick is released it leans back and returns.
+- The supply voltage used to convert volts to duty cycle is fixed at 12 V; the effective loop gain drops as the battery discharges.
+- The controller is chosen at compile time, not from the transmitter.
+- Wheel speed resolution is limited by `TI1` encoder mode. Switching to `TI1 and TI2` would double it.

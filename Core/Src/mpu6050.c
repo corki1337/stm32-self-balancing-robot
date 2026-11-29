@@ -75,7 +75,7 @@ bool mpu6050_read_all(IMU_Raw_t *data){
 
 	uint8_t buf[14];
 
-	if(HAL_I2C_Mem_Read(&hi2c1, (MPU6050_I2C_ADDR<<1), MPU6050_FIRST_ACC_BIT, I2C_MEMADD_SIZE_8BIT, buf, 14, 100) != HAL_OK){
+	if(HAL_I2C_Mem_Read(&hi2c1, (MPU6050_I2C_ADDR<<1), MPU6050_FIRST_ACC_BIT, I2C_MEMADD_SIZE_8BIT, buf, 14, 2) != HAL_OK){
 		return false;
 	}
 

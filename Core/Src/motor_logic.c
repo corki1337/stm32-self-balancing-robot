@@ -3,7 +3,7 @@
 
 
 #define DEAD_ZONE 2.f
-#define MINIMAL_SPEED 5.f
+#define MINIMAL_SPEED 3.f
 #define MAX_SPEED 100.f
 #define MOTOR_PWM_MAX 3999.f
 
