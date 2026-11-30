@@ -43,12 +43,19 @@ void vControlTask(void *pvParameters){
 			.saturation = 12.f
 	};
 	Balance_Controller_t controller = {
-			.mode = 0,
+			.mode = 1,
 			.pid_angle = &pid1,
 			.pid_speed = &pid_speed,
 			.angle_sp = 0.f,
 			.lqr = &lqr };
 	Balance_State_t state = {0};
+
+	KalmanFilter_t kalman = {
+			.Q_angle = 0.001f,
+			.Q_bias = 0.0003f,
+			.R_measure = 1.0f
+	};
+
 
 	float wheel_speed_filt = 0.f;
 
@@ -56,8 +63,11 @@ void vControlTask(void *pvParameters){
 
 	float speed_setpoint = 0.f;
 	float turn = 0.f;
-	float current_angle = 0.f;
+	float complementary_angle = 0.f;
+	float kalman_angle = 0.f;
+	IMU_Raw_t raw_mpu_data;
 	IMU_t scaled_data = {0};
+
 	RC_Command_t command = {0};
 
 	encoder_start();
@@ -68,8 +78,11 @@ void vControlTask(void *pvParameters){
 	mpu6050_init();
 	vTaskDelay(pdMS_TO_TICKS(1000));
 
-
-
+	while(!mpu6050_read_all(&raw_mpu_data)){
+		vTaskDelay(pdMS_TO_TICKS(5));
+	}
+	mpu6050_convert(&raw_mpu_data, &scaled_data);
+	KalmanInit(&kalman, accel_angle(&scaled_data));
 
 
 	int16_t buffer_l[10] = {0};
@@ -86,12 +99,6 @@ void vControlTask(void *pvParameters){
 	xLastWakeTime = xTaskGetTickCount();
 	for(;;){
 
-
-
-		IMU_Raw_t raw_mpu_data;
-
-
-
 		xQueueReceive(rcQueue, &command, 0);
 
 		speed_setpoint = command.speed;
@@ -99,13 +106,15 @@ void vControlTask(void *pvParameters){
 
 		if(mpu6050_read_all(&raw_mpu_data)){
 			mpu6050_convert(&raw_mpu_data, &scaled_data);
-			current_angle = ComplementaryFilter(&scaled_data, 0.001);
+			complementary_angle = ComplementaryFilter(&scaled_data, 0.001);
+			kalman_angle = KalmanUpdate(&kalman, accel_angle(&scaled_data), -scaled_data.gyro_y, 0.001f);
 			//printf("Current angle: %f\n", current_angle);
 		}else{
 			//printf("IMU failed\n");
 		}
 
-		if(current_angle > 50.f || current_angle < -50.f){
+
+		if(kalman_angle > 50.f || kalman_angle < -50.f){
 			stop_motors_fnc();
 		}
 
@@ -126,7 +135,7 @@ void vControlTask(void *pvParameters){
 		last_l = left;
 		last_r = right;
 
-		state.angle = current_angle;
+		state.angle = kalman_angle;
 		state.angle_rate = -scaled_data.gyro_y;
 		state.wheel_speed = wheel_speed_filt;
 		state.wheel_pos = wheel_pos;
@@ -148,8 +157,8 @@ void vControlTask(void *pvParameters){
 
 			Log_Frame_t frame = {
 					.tick = xTaskGetTickCount(),
-					.complementary_angle = current_angle,
-					.kalman_angle = 0.f,
+					.complementary_angle = complementary_angle,
+					.kalman_angle = kalman_angle,
 					.angle_sp = controller.angle_sp,
 					.u = u,
 					.wheel_speed = wheel_speed_filt

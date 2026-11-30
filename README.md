@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/corki1337/stm32-self-balancing-robot/actions/workflows/tests.yml/badge.svg)](https://github.com/corki1337/stm32-self-balancing-robot/actions/workflows/tests.yml)
 
-A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRTOS**. It can balance with either of two controllers: a **cascaded PID** (PI wheel-speed loop + PD tilt-angle loop) or a **full-state LQR** designed from a physical model of the robot in MATLAB. Tilt angle is estimated from an **MPU6050** via a complementary filter. Drive and steering commands come from an RC transmitter through an **ExpressLRS** receiver over the **CRSF** protocol, implemented from scratch and covered by host-side unit tests that run in GitHub Actions.
+A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRTOS**. It can balance with either of two controllers: a **cascaded PID** (PI wheel-speed loop + PD tilt-angle loop) or a **full-state LQR** designed from a physical model of the robot in MATLAB. Tilt angle is estimated from an **MPU6050** by a two-state **Kalman filter** (angle + gyroscope bias), with a complementary filter running alongside as a reference. Drive and steering commands come from an RC transmitter through an **ExpressLRS** receiver over the **CRSF** protocol, implemented from scratch and covered by host-side unit tests that run in GitHub Actions.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Robot balancing and driving under RC control" width="480">
@@ -29,8 +29,6 @@ A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRT
 - [Project Structure](#project-structure)
 - [Building and Flashing](#building-and-flashing)
 - [Tuning](#tuning)
-- [Known Limitations](#known-limitations)
-
 ---
 
 ## Key Features
@@ -39,6 +37,7 @@ A two-wheeled inverted-pendulum robot built on the **STM32L476RG** with **FreeRT
 - **Two interchangeable controllers** behind a common interface (`balance_update()`): cascaded PID or LQR, selected with a single field.
 - **LQR designed from a physical model**: 4-state linearized model (position, velocity, tilt, tilt rate) with a DC motor model including back-EMF; gains computed in MATLAB (`tools/robot_model.m`).
 - **Cascaded PID**: outer PI wheel-speed loop (100 Hz) sets the tilt reference for an inner PD angle loop (1 kHz), with the D-term taken from the gyroscope and anti-windup.
+- **Kalman filter for tilt**: estimates the tilt angle and the residual gyroscope bias, tuned from logged comparisons against a complementary filter.
 - **Wheel speed at 1 kHz** from a 10 ms sliding window over encoder counts, without losing resolution.
 - **Custom CRSF parser**: sync on the address byte, CRC-8 (DVB-S2) verification, and unpacking of 16 × 11-bit channels.
 - **UART with DMA in Receive-to-Idle mode**: one interrupt per frame instead of per byte; processing runs in a task, not in the ISR.
@@ -119,16 +118,81 @@ Both controllers read the same state, gathered every 1 ms into `Balance_State_t`
 
 | Field | Source | Unit |
 |---|---|---|
-| `angle` | complementary filter (IMU) | ° |
+| `angle` | Kalman filter (IMU) | ° |
 | `angle_rate` | gyroscope Y axis | °/s |
 | `wheel_speed` | encoders, 10 ms sliding window + low-pass filter | ticks / 10 ms |
 | `wheel_pos` | encoders, accumulated | ticks |
 
-### Tilt Angle: Complementary Filter
+### Tilt Angle
+
+The gyroscope tracks fast changes but drifts when integrated; the accelerometer gives an absolute angle relative to gravity but is noisy and disturbed by the robot's own accelerations. Both filters below combine the two: short-term motion from the gyroscope, long-term reference from the accelerometer.
+
+Both use the same accelerometer angle (`accel_angle()` in `filters.c`):
 
 ```
 θ_acc = atan2(a_x, √(a_y² + a_z²))
-θ     = α · (θ_prev − ω_y · dt) + (1 − α) · θ_acc
+```
+
+The Kalman filter drives the controllers. The complementary filter still runs every cycle and is logged next to it for comparison.
+
+#### Kalman Filter (used by the controllers)
+
+**State and inputs**
+
+```
+x = [ θ, b ]ᵀ        tilt angle [°], gyroscope bias [°/s]
+ω = −gyro_y          gyroscope rate, used in the prediction step
+z = θ_acc            accelerometer angle, used in the correction step
+```
+
+**Model**
+
+```
+θ_k = θ_{k−1} + dt · (ω − b)
+b_k = b_{k−1}
+```
+
+The gyroscope is already zeroed at startup (see below), so `b` tracks only the **residual bias**, for example drift as the sensor warms up. The accelerometer measures only the angle, but the filter still estimates the bias through the correlation between angle error and bias error that builds up in `P` during prediction.
+
+**Every 1 ms (`KalmanUpdate()` in `filters.c`)**
+
+1. **Predict**: integrate the bias-corrected gyro rate, then grow the covariance: `P = F·P·Fᵀ + Q·dt`, with `F = [[1, −dt], [0, 1]]`.
+2. **Correct**: innovation `y = θ_acc − θ`, innovation variance `S = P₀₀ + R`, gains `K = [P₀₀, P₁₀]ᵀ / S`. Update `θ` and `b` with `K·y`, then shrink the covariance: `P = (I − K·H)·P`, with `H = [1, 0]`.
+
+**Parameters**
+
+| Parameter | Value | Meaning |
+|---|---|---|
+| `Q_angle` | 0.001 | process noise of the angle (gyroscope noise) |
+| `Q_bias` | 0.0003 | how fast the gyroscope bias may drift |
+| `R_measure` | 1.0 | accelerometer angle noise |
+| initial `θ` | first accelerometer reading | not 0°, so the filter does not need to converge at startup |
+| initial `b` | 0 | gyroscope already calibrated |
+| initial `P` | diag(1, 0.1) | ≈ 1° angle and ≈ 0.3 °/s bias uncertainty |
+
+At steady state the angle gain settles near `K₀ ≈ √(Q_angle·dt / R) ≈ 0.001`. That is about half the complementary filter's `1 − α = 0.002`, so the Kalman filter relies on the accelerometer less, with a time constant of roughly 1 s.
+
+#### Tuning From Logs
+
+The parameters were chosen by logging both filters side by side (`tools/plot_filters.py`) during manual pushes:
+
+| Setting | Observation |
+|---|---|
+| `R = 0.03`, `Q_bias = 0.003` (common values from online examples) | Kalman gain ≈ 3× the complementary one. Pushes produced **6–9° spikes** in the Kalman angle that the gyroscope did not confirm: horizontal acceleration from the push corrupts `θ_acc`. |
+| `R = 0.3` | Spikes gone; both filters nearly identical. Slow **±0.75° waves** remained after each push, as the bias estimate absorbed push transients and then relaxed back over 2–3 s. |
+| `R = 1.0`, `Q_bias = 0.0003` | Waves reduced and gone within about 1 s; the difference between the filters is flat at rest. The robot balances on this estimate with the LQR, gains unchanged. |
+
+At rest the complementary angle sits about 0.1–0.25° away from the Kalman angle, with the offset changing between power-ups. This is consistent with a residual gyroscope bias, which a complementary filter turns into a constant angle error (≈ bias × τ). The Kalman filter estimates the bias and removes it.
+
+<p align="center">
+  <img src="docs/filters_comparison.png" alt="Complementary vs Kalman tilt angle during manual pushes, and their difference" width="800">
+  <br><em>Complementary vs Kalman filter (final tuning), robot balancing with the LQR on the Kalman estimate</em>
+</p>
+
+#### Complementary Filter (reference)
+
+```
+θ = α · (θ_prev − ω_y · dt) + (1 − α) · θ_acc
 ```
 
 | Parameter | Value | Meaning |
@@ -137,7 +201,7 @@ Both controllers read the same state, gathered every 1 ms into `Balance_State_t`
 | `dt` | 1 ms | loop period |
 | time constant | ≈ 0.5 s | `τ = α·dt / (1 − α)` |
 
-The gyroscope tracks fast changes but drifts when integrated; the accelerometer gives an absolute angle relative to gravity but is noisy and disturbed by the robot's own accelerations. The filter takes the high frequencies from the gyroscope and only the slow component from the accelerometer.
+This is the same structure as the Kalman correction step with a fixed gain `K = 1 − α`, but without a bias state.
 
 **MPU6050 configuration**: accelerometer ±2 g, gyroscope ±500 °/s, DLPF setting 3 (≈ 44 Hz), all 14 data bytes read in one I²C transfer from `0x3B`. The gyroscope zero offset is averaged over 500 samples at startup, so **the robot must remain stationary during calibration**.
 
@@ -328,8 +392,8 @@ Every 10 ms the control task sends a `Log_Frame_t` to the logging task, which fo
 | Column | Content |
 |---|---|
 | `tick` | FreeRTOS tick [ms] |
-| `complementary_angle` | tilt angle [°] |
-| `kalman_angle` | reserved for a future Kalman filter (currently 0) |
+| `complementary_angle` | tilt angle from the complementary filter (reference) [°] |
+| `kalman_angle` | tilt angle from the Kalman filter (used by the controllers) [°] |
 | `angle_setpoint` | angle setpoint of the PID cascade [°] |
 | `u` | controller output [% PWM] |
 | `wheel_speed` | filtered wheel speed [ticks / 10 ms] |
@@ -339,7 +403,8 @@ On the PC side (`tools/`, requires Python 3):
 ```bash
 pip install -r tools/requirements.txt
 python tools/log_to_csv.py    # records to logs/<timestamp>.csv, stop with Ctrl+C
-python tools/plot_log.py      # plots the most recent log
+python tools/plot_control.py  # most recent log: tilt angle, angle setpoint, controller output
+python tools/plot_filters.py  # most recent log: complementary vs Kalman angle and their difference
 ```
 
 The serial port is set by `PORT` in `log_to_csv.py`. The `logs/` directory is git-ignored.
@@ -394,7 +459,7 @@ Core/
     ├── balance.c              # controller selection, PID cascade, LQR state conversion
     ├── pid.c                  # PID with D-from-measurement and anti-windup
     ├── lqr.c                  # state-feedback law u = −K(x − x_ref) with saturation
-    ├── filters.c              # complementary filter
+    ├── filters.c              # accelerometer angle, Kalman filter, complementary filter
     ├── mpu6050.c              # init, gyroscope calibration, I²C read
     ├── encoder.c              # encoder timers
     ├── DRV8874.c              # PWM + PH output, tip-over stop
@@ -409,7 +474,8 @@ test/
 tools/
 ├── robot_model.m              # robot model and LQR gain design (MATLAB)
 ├── log_to_csv.py              # serial log recorder
-├── plot_log.py                # log plotter
+├── plot_control.py            # controller log plotter
+├── plot_filters.py            # tilt filter comparison plotter
 └── requirements.txt
 docs/                          # demo GIF and plots
 .github/workflows/tests.yml    # CI
@@ -453,13 +519,12 @@ Peripheral and FreeRTOS configuration is in `robocik.ioc` (STM32CubeMX).
 2. Change one weight at a time, by a factor of 2–3, and compare logs from the same test.
 3. Vibrations while standing: increase `R_u` or reduce `Q(4)`. Slow position drift: increase `Q(1)`.
 
+### Kalman Filter
+
+Parameters are set in the `KalmanFilter_t` initializer in `control_task.c`. Compare both filters with `tools/plot_filters.py` and change one value per test.
+
+1. **Spikes during pushes or braking** (the accelerometer's own acceleration leaking in): increase `R_measure`.
+2. **Slow correction of drift** (angle takes long to settle after a disturbance): decrease `R_measure` or increase `Q_angle`.
+3. **Slow waves in the difference plot after pushes** (bias estimate reacting to transients): decrease `Q_bias`. The real bias drifts over minutes, not seconds.
+
 `MAX_SPEED` and `MAX_TURN` in `communication_task.c` set the stick sensitivity for both controllers.
-
----
-
-## Known Limitations
-
-- **LQR overshoots the commanded speed when driving.** Holding a constant speed requires a constant voltage to overcome motor back-EMF (≈ 11 V per m/s). Without a velocity feedforward term, the LQR can only produce it from a tracking error, so it drives faster than commanded and ends up ahead of the position reference. After the stick is released it leans back and returns.
-- The supply voltage used to convert volts to duty cycle is fixed at 12 V; the effective loop gain drops as the battery discharges.
-- The controller is chosen at compile time, not from the transmitter.
-- Wheel speed resolution is limited by `TI1` encoder mode. Switching to `TI1 and TI2` would double it.

@@ -12,20 +12,16 @@ t = (df["tick"] - df["tick"].iloc[0]) / 1000
 
 fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True)
 
-ax1.plot(t, df["complementary_angle"], label="angle")
-ax1.plot(t, df["angle_setpoint"], label="setpoint")
-ax1.set_ylabel("angle [°]")
+ax1.plot(t, df["kalman_angle"], label="complementary angle")
+ax1.plot(t, df["kalman_angle"], label="kalman angle")
 ax1.legend()
+ax1.set_ylabel("angle [°]")
 ax1.grid(True)
 
-
+ax2.plot(t, df["complementary_angle"] - df["kalman_angle"], label="difference between filters")
+ax2.set_ylabel("difference [°]")
 ax2.set_xlabel("time [s]")
-ax2.plot(t, df["u"], label = "u output")
-ax2.set_ylabel("motor PWM output [%]")
 ax2.legend()
 ax2.grid(True)
+
 plt.show()
-
-
-
-
